@@ -10,6 +10,73 @@ import time
 import sounddevice as sd
 import queue
 
+try:
+    import miniupnpc  # type: ignore
+except Exception:  # pragma: no cover
+    miniupnpc = None
+
+
+class _UpnpPortMapping:
+    def __init__(self, external_port: int, internal_port: int, protocol: str = "TCP", description: str = "audio-chat"):
+        self._external_port = int(external_port)
+        self._internal_port = int(internal_port)
+        self._protocol = protocol
+        self._description = description
+        self._upnp = None
+        self._internal_ip = None
+
+    def open(self) -> None:
+        if miniupnpc is None:
+            raise RuntimeError("miniupnpc is not installed. Install with: pip install miniupnpc")
+
+        u = miniupnpc.UPnP()
+        u.discoverdelay = 200
+        n = u.discover()
+        if n <= 0:
+            raise RuntimeError("No UPnP devices discovered")
+        u.selectigd()
+
+        internal_ip = getattr(u, "lanaddr", None)
+        if not internal_ip:
+            raise RuntimeError("UPnP device did not report a LAN address")
+
+        # Lease duration of 0 usually means "permanent" until router reboot.
+        ok = u.addportmapping(
+            self._external_port,
+            self._protocol,
+            internal_ip,
+            self._internal_port,
+            self._description,
+            "",
+            0,
+        )
+
+        self._upnp = u
+        self._internal_ip = internal_ip
+        try:
+            ext_ip = u.externalipaddress()
+        except Exception:
+            ext_ip = "<unknown>"
+
+        if not ok:
+            raise RuntimeError("UPnP addportmapping() failed")
+
+        logger.info(
+            f"UPnP mapping added: {ext_ip}:{self._external_port} -> {internal_ip}:{self._internal_port} ({self._protocol})"
+        )
+
+    def close(self) -> None:
+        if self._upnp is None:
+            return
+        try:
+            self._upnp.deleteportmapping(self._external_port, self._protocol)
+            logger.info(f"UPnP mapping removed: {self._external_port}/{self._protocol}")
+        except Exception as e:
+            logger.warning(f"Failed to remove UPnP mapping: {e}")
+        finally:
+            self._upnp = None
+            self._internal_ip = None
+
 def list_audio_devices():
     print("Available audio devices:")
     devices = PvRecorder.get_available_devices()
@@ -232,9 +299,10 @@ class webWrapper:
 @click.option('--dest-port', default=-1, type=int, help='Port of the target device')
 @click.option('--bind-ip', default="0.0.0.0", type=str, help='(Host mode) IP/interface to bind to. Use 127.0.0.1 for same-machine.')
 @click.option('--bind-port', default=-1, type=int, help='(Host mode) Port to bind to (defaults to --dest-port)')
+@click.option('--upnp', is_flag=True, help='(Host mode) Try to open the port automatically via UPnP (miniupnpc)')
 @click.option('--host', '-H', is_flag=True, help='Run as host (server mode)')
 @click.option('--mute', '-M', is_flag=True, help='mute audio output')
-def main(device_index, dest_ip, dest_port, bind_ip, bind_port, host, mute):
+def main(device_index, dest_ip, dest_port, bind_ip, bind_port, upnp, host, mute):
 
     logger.info(f"Current IP address: {socket.gethostbyname(socket.gethostname())}")
 
@@ -261,6 +329,18 @@ def main(device_index, dest_ip, dest_port, bind_ip, bind_port, host, mute):
         effective_bind_port = None if bind_port == -1 else bind_port
         if host and effective_bind_port is None:
             effective_bind_port = dest_port
+
+        upnp_mapping = None
+        if host and upnp:
+            # Map the external dest_port (or bind_port override) to the local bind port.
+            external_port = int(dest_port if dest_port != -1 else effective_bind_port)
+            internal_port = int(effective_bind_port)
+            upnp_mapping = _UpnpPortMapping(external_port=external_port, internal_port=internal_port)
+            try:
+                upnp_mapping.open()
+            except Exception as e:
+                logger.warning(f"UPnP setup failed (continuing without it): {e}")
+                upnp_mapping = None
 
         networkInterface = webWrapper(dest_ip, dest_port, host, bind_ip=bind_ip, bind_port=effective_bind_port)
         await networkInterface.aconnect()
@@ -338,6 +418,8 @@ def main(device_index, dest_ip, dest_port, bind_ip, bind_port, host, mute):
                 except Exception:
                     pass
             await networkInterface.aclose()
+            if upnp_mapping is not None:
+                upnp_mapping.close()
 
     asyncio.run(run_app())
 
