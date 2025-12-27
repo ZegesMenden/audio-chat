@@ -146,8 +146,10 @@ class webWrapper:
         
         # Stream transport is byte-oriented; we frame messages so RX can reconstruct
         # fixed-size PCM blocks without depending on TCP chunk boundaries.
-        self.__rx_frames: asyncio.Queue[bytes] = asyncio.Queue(maxsize=256)
-        self.__tx_frames: asyncio.Queue[bytes] = asyncio.Queue(maxsize=256)
+        # Keep these small to avoid multi-second latency. With 512-sample frames at 16 kHz,
+        # each frame is ~32 ms. 16 frames ~= 512 ms of buffering.
+        self.__rx_frames: asyncio.Queue[bytes] = asyncio.Queue(maxsize=16)
+        self.__tx_frames: asyncio.Queue[bytes] = asyncio.Queue(maxsize=16)
         self.__rx_buf = bytearray()
 
         self.__connected = asyncio.Event()
@@ -169,6 +171,15 @@ class webWrapper:
         print(f"Client connected from {addr[0]}:{addr[1]}")
         self.__reader: asyncio.StreamReader = reader
         self.__writer: asyncio.StreamWriter = writer
+
+        # Reduce latency for small audio frames.
+        try:
+            sock = writer.get_extra_info("socket")
+            if sock is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+
         self.__server.close()
         self.__connected.set()
 
@@ -179,16 +190,16 @@ class webWrapper:
     async def __connectionLoop(self):
         while True:
             if self.__writer and not self.__writer.is_closing():
-                # TX: send at most one framed payload per tick.
-                try:
-                    payload = self.__tx_frames.get_nowait()
-                except asyncio.QueueEmpty:
-                    payload = None
+                # TX: drain a few frames per tick to keep up.
+                for _ in range(8):
+                    try:
+                        payload = self.__tx_frames.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
 
-                if payload is not None:
                     header = len(payload).to_bytes(4, byteorder="big", signed=False)
                     self.__writer.write(header + payload)
-                    await self.__writer.drain()
+                await self.__writer.drain()
             
             if self.__reader:
                 try:
@@ -237,6 +248,13 @@ class webWrapper:
             await self.__server.start_serving()
         else:
             self.__reader, self.__writer = await asyncio.open_connection(self.__ip, int(self.__port))
+            # Reduce latency for small audio frames.
+            try:
+                sock = self.__writer.get_extra_info("socket") if self.__writer is not None else None
+                if sock is not None:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
             self.__connected.set()
             if self.__connectionLoopTask is not None:
                 self.__connectionLoopTask.cancel()
@@ -276,7 +294,19 @@ class webWrapper:
         if not isinstance(payload, (bytes, bytearray, memoryview)):
             raise TypeError("payload must be bytes-like")
         await self.wait_connected()
-        await self.__tx_frames.put(bytes(payload))
+        # Real-time policy: if we're falling behind, drop older audio.
+        data = bytes(payload)
+        try:
+            self.__tx_frames.put_nowait(data)
+        except asyncio.QueueFull:
+            try:
+                _ = self.__tx_frames.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                self.__tx_frames.put_nowait(data)
+            except asyncio.QueueFull:
+                pass
 
     async def arecv(self) -> bytes:
         await self.wait_connected()
@@ -348,8 +378,12 @@ def main(device_index, dest_ip, dest_port, bind_ip, bind_port, upnp, host, mute)
         frame_length = 512
         bytes_per_frame = frame_length * 2  # int16 mono
 
+        # Target a small amount of audio queued for playback to avoid "seconds" of delay.
+        # Each frame is ~32 ms at 16 kHz.
+        playback_target_frames = 3
+
         # Thread-safe jitter buffer for audio output (sounddevice callback is not async).
-        playback_q: queue.Queue[bytes] = queue.Queue(maxsize=256)
+        playback_q: queue.Queue[bytes] = queue.Queue(maxsize=12)
 
         stream = None
         if not mute:
@@ -374,6 +408,7 @@ def main(device_index, dest_ip, dest_port, bind_ip, bind_port, upnp, host, mute)
                 channels=1,
                 dtype="int16",
                 blocksize=frame_length,
+                latency="low",
                 callback=callback,
             )
             stream.start()
@@ -396,6 +431,13 @@ def main(device_index, dest_ip, dest_port, bind_ip, bind_port, upnp, host, mute)
                         # Keep output stream happy even if framing changes.
                         pcm = pcm[:bytes_per_frame].ljust(bytes_per_frame, b"\x00")
                     if not mute:
+                        # If we're building up too much delay, drop old audio first.
+                        # queue.Queue.qsize() is approximate but good enough here.
+                        while playback_q.qsize() > playback_target_frames:
+                            try:
+                                _ = playback_q.get_nowait()
+                            except queue.Empty:
+                                break
                         try:
                             playback_q.put_nowait(pcm)
                         except queue.Full:
