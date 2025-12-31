@@ -9,6 +9,10 @@ import wave
 import time
 import sounddevice as sd
 import queue
+import cv2
+import threading
+from collections import deque
+from typing import Deque, Optional, Tuple
 
 try:
     import miniupnpc  # type: ignore
@@ -16,7 +20,7 @@ except Exception:  # pragma: no cover
     miniupnpc = None
 
 
-class _UpnpPortMapping:
+class UpnpPortMapping:
     def __init__(self, external_port: int, internal_port: int, protocol: str = "TCP", description: str = "audio-chat"):
         self._external_port = int(external_port)
         self._internal_port = int(internal_port)
@@ -134,6 +138,201 @@ class micInterface():
             self.__recorder.delete()
             logger.info("Recorder stopped and deleted.")
 
+class cameraInterface():
+
+    def __init__(
+        self,
+        camera_index: int = 0,
+        *,
+        buffer_size: int = 4,
+        api_preference: int | None = None,
+        requested_width: int | None = None,
+        requested_height: int | None = None,
+        requested_fps: int | None = None,
+        auto_start: bool = True,
+        color: str = "bgr",
+    ) -> None:
+        if buffer_size <= 0:
+            raise ValueError("buffer_size must be > 0")
+
+        self.__camera_index = int(camera_index)
+        self.__api_preference = api_preference
+        self.__requested_width = requested_width
+        self.__requested_height = requested_height
+        self.__requested_fps = requested_fps
+
+        self.__color = color.lower()
+        if self.__color not in {"bgr", "rgb"}:
+            raise ValueError("color must be 'bgr' or 'rgb'")
+
+        self.__camera: cv2.VideoCapture | None = None
+        self.__frames: Deque[np.ndarray] = deque(maxlen=int(buffer_size))
+
+        self.__first_frame_event = threading.Event()
+
+        self.__lock = threading.Lock()
+        self.__stop_event = threading.Event()
+        self.__thread: threading.Thread | None = None
+
+        if auto_start:
+            self.open()
+
+    def open(self) -> None:
+        if self.__camera is not None:
+            return
+
+        # Windows tends to work better with DirectShow; allow override.
+        if self.__api_preference is None:
+            cap = cv2.VideoCapture(self.__camera_index, cv2.CAP_DSHOW)
+        else:
+            cap = cv2.VideoCapture(self.__camera_index, int(self.__api_preference))
+
+        if not cap.isOpened():
+            cap.release()
+            raise RuntimeError(f"Failed to open camera index {self.__camera_index}")
+
+        if self.__requested_width is not None:
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(self.__requested_width))
+        if self.__requested_height is not None:
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(self.__requested_height))
+        if self.__requested_fps is not None:
+            cap.set(cv2.CAP_PROP_FPS, int(self.__requested_fps))
+
+        self.__camera = cap
+        self.__stop_event.clear()
+        self.__thread = threading.Thread(target=self.__capture_loop, name="cameraInterface", daemon=True)
+        self.__thread.start()
+
+    def close(self) -> None:
+        self.__stop_event.set()
+        self.__first_frame_event.clear()
+
+        t = self.__thread
+        if t is not None and t.is_alive():
+            t.join(timeout=1.5)
+        self.__thread = None
+
+        cam = self.__camera
+        self.__camera = None
+        if cam is not None:
+            try:
+                cam.release()
+            except Exception:
+                pass
+
+        with self.__lock:
+            self.__frames.clear()
+
+    @property
+    def is_open(self) -> bool:
+        cam = self.__camera
+        return bool(cam is not None and cam.isOpened())
+
+    def get_latest(self, *, copy: bool = True, color: str | None = None) -> np.ndarray:
+        """Return the most recent frame as a NumPy array.
+
+        Raises RuntimeError if no frame has been captured yet.
+        """
+        with self.__lock:
+            if not self.__frames:
+                raise RuntimeError("No camera frames available yet")
+            frame = self.__frames[-1]
+
+        out = frame.copy() if copy else frame
+        return self.__convert_color(out, color=color)
+
+    def get_buffer(self, *, copy: bool = True, color: str | None = None) -> list[np.ndarray]:
+        """Return a snapshot list of the current buffered frames (oldest -> newest)."""
+        with self.__lock:
+            frames = list(self.__frames)
+        if copy:
+            frames = [f.copy() for f in frames]
+        if color is None and self.__color == "bgr":
+            return frames
+        return [self.__convert_color(f, color=color) for f in frames]
+
+    def wait_for_frame(self, timeout: float | None = None) -> bool:
+        """Block until at least one frame has been captured.
+
+        Returns True if a frame arrived, False on timeout.
+        """
+        return self.__first_frame_event.wait(timeout=timeout)
+
+    def get_frame(
+        self,
+        width: int,
+        height: int,
+        *,
+        copy: bool = True,
+        interpolation: int = cv2.INTER_AREA,
+        color: str | None = None,
+    ) -> np.ndarray:
+        """Return the most recent frame resized to (width, height) as a NumPy array."""
+        if width <= 0 or height <= 0:
+            raise ValueError("width and height must be > 0")
+
+        frame = self.get_latest(copy=copy, color=None)
+        h, w = frame.shape[:2]
+        if (w, h) != (int(width), int(height)):
+            frame = cv2.resize(frame, (int(width), int(height)), interpolation=interpolation)
+
+        return self.__convert_color(frame, color=color)
+
+    def get_frame_like(
+        self,
+        shape: Tuple[int, int],
+        *,
+        copy: bool = True,
+        interpolation: int = cv2.INTER_AREA,
+        color: str | None = None,
+    ) -> np.ndarray:
+        """Return the most recent frame resized to (height, width)."""
+        height, width = int(shape[0]), int(shape[1])
+        return self.get_frame(width=width, height=height, copy=copy, interpolation=interpolation, color=color)
+
+    def __convert_color(self, frame: np.ndarray, *, color: str | None) -> np.ndarray:
+        target = (color or self.__color).lower()
+        if target not in {"bgr", "rgb"}:
+            raise ValueError("color must be 'bgr' or 'rgb'")
+        if target == "bgr":
+            return frame
+        # OpenCV produces BGR by default.
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+    def __capture_loop(self) -> None:
+        last_warn = 0.0
+        while not self.__stop_event.is_set():
+            cam = self.__camera
+            if cam is None:
+                break
+
+            ok, frame = cam.read()
+            if not ok or frame is None:
+                now = time.time()
+                if now - last_warn > 2.0:
+                    logger.warning("Camera read failed; retrying")
+                    last_warn = now
+                time.sleep(0.01)
+                continue
+
+            with self.__lock:
+                self.__frames.append(frame)
+                self.__first_frame_event.set()
+
+    def __enter__(self):
+        self.open()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
 class webWrapper:
 
     def __init__(self, ip, port, isHost, bind_ip: str = "0.0.0.0", bind_port: int | None = None):
@@ -145,11 +344,14 @@ class webWrapper:
         self.__bind_port = int(bind_port) if bind_port is not None else int(port)
         
         # Stream transport is byte-oriented; we frame messages so RX can reconstruct
-        # fixed-size PCM blocks without depending on TCP chunk boundaries.
-        # Keep these small to avoid multi-second latency. With 512-sample frames at 16 kHz,
-        # each frame is ~32 ms. 16 frames ~= 512 ms of buffering.
-        self.__rx_frames: asyncio.Queue[bytes] = asyncio.Queue(maxsize=16)
-        self.__tx_frames: asyncio.Queue[bytes] = asyncio.Queue(maxsize=16)
+        # message boundaries without depending on TCP chunk boundaries.
+        # We multiplex audio + video within the same framed stream.
+        self.__rx_audio: asyncio.Queue[bytes] = asyncio.Queue(maxsize=24)
+        self.__rx_video: asyncio.Queue[bytes] = asyncio.Queue(maxsize=2)
+
+        # Keep audio prioritized over video to avoid latency spikes.
+        self.__tx_audio: asyncio.Queue[bytes] = asyncio.Queue(maxsize=24)
+        self.__tx_video: asyncio.Queue[bytes] = asyncio.Queue(maxsize=2)
         self.__rx_buf = bytearray()
 
         self.__connected = asyncio.Event()
@@ -160,6 +362,10 @@ class webWrapper:
         self.__server = None
 
         self.__connectionLoopTask: asyncio.Task|None = None
+
+        # Message type byte inside the framed payload.
+        self.__KIND_AUDIO = 1
+        self.__KIND_VIDEO = 2
 
     def __connection_cb(self, reader, writer):
         addr = writer.get_extra_info('peername')
@@ -190,13 +396,20 @@ class webWrapper:
     async def __connectionLoop(self):
         while True:
             if self.__writer and not self.__writer.is_closing():
-                # TX: drain a few frames per tick to keep up.
-                for _ in range(8):
+                # TX: drain audio first (low-latency), then send at most one video frame per tick.
+                for _ in range(10):
                     try:
-                        payload = self.__tx_frames.get_nowait()
+                        payload = self.__tx_audio.get_nowait()
                     except asyncio.QueueEmpty:
                         break
+                    header = len(payload).to_bytes(4, byteorder="big", signed=False)
+                    self.__writer.write(header + payload)
 
+                try:
+                    payload = self.__tx_video.get_nowait()
+                except asyncio.QueueEmpty:
+                    payload = None
+                if payload is not None:
                     header = len(payload).to_bytes(4, byteorder="big", signed=False)
                     self.__writer.write(header + payload)
                 await self.__writer.drain()
@@ -225,18 +438,14 @@ class webWrapper:
                             break
                         payload = bytes(self.__rx_buf[4:4 + n])
                         del self.__rx_buf[:4 + n]
-                        try:
-                            self.__rx_frames.put_nowait(payload)
-                        except asyncio.QueueFull:
-                            # Jitter buffer full; drop oldest audio.
-                            try:
-                                _ = self.__rx_frames.get_nowait()
-                            except asyncio.QueueEmpty:
-                                pass
-                            try:
-                                self.__rx_frames.put_nowait(payload)
-                            except asyncio.QueueFull:
-                                pass
+                        kind, body = self.__decode_typed_payload(payload)
+                        if kind == self.__KIND_AUDIO:
+                            self.__put_drop_oldest(self.__rx_audio, body)
+                        elif kind == self.__KIND_VIDEO:
+                            self.__put_drop_oldest(self.__rx_video, body)
+                        else:
+                            # Unknown kind; drop.
+                            pass
             
             await asyncio.sleep(0.001)
 
@@ -290,27 +499,50 @@ class webWrapper:
     async def wait_connected(self) -> None:
         await self.__connected.wait()
 
-    async def asend(self, payload: bytes) -> None:
-        if not isinstance(payload, (bytes, bytearray, memoryview)):
-            raise TypeError("payload must be bytes-like")
-        await self.wait_connected()
-        # Real-time policy: if we're falling behind, drop older audio.
-        data = bytes(payload)
+    def __encode_typed_payload(self, kind: int, body: bytes) -> bytes:
+        if kind not in (self.__KIND_AUDIO, self.__KIND_VIDEO):
+            raise ValueError("invalid message kind")
+        if not isinstance(body, (bytes, bytearray, memoryview)):
+            raise TypeError("body must be bytes-like")
+        b = bytes(body)
+        return bytes([kind]) + b
+
+    def __decode_typed_payload(self, payload: bytes) -> tuple[int, bytes]:
+        if not payload:
+            return 0, b""
+        kind = payload[0]
+        return kind, payload[1:]
+
+    def __put_drop_oldest(self, q: asyncio.Queue[bytes], item: bytes) -> None:
         try:
-            self.__tx_frames.put_nowait(data)
+            q.put_nowait(item)
         except asyncio.QueueFull:
             try:
-                _ = self.__tx_frames.get_nowait()
+                _ = q.get_nowait()
             except asyncio.QueueEmpty:
                 pass
             try:
-                self.__tx_frames.put_nowait(data)
+                q.put_nowait(item)
             except asyncio.QueueFull:
                 pass
 
-    async def arecv(self) -> bytes:
+    async def asend_audio(self, pcm: bytes) -> None:
         await self.wait_connected()
-        return await self.__rx_frames.get()
+        payload = self.__encode_typed_payload(self.__KIND_AUDIO, pcm)
+        self.__put_drop_oldest(self.__tx_audio, payload)
+
+    async def asend_video(self, encoded_frame: bytes) -> None:
+        await self.wait_connected()
+        payload = self.__encode_typed_payload(self.__KIND_VIDEO, encoded_frame)
+        self.__put_drop_oldest(self.__tx_video, payload)
+
+    async def arecv_audio(self) -> bytes:
+        await self.wait_connected()
+        return await self.__rx_audio.get()
+
+    async def arecv_video(self) -> bytes:
+        await self.wait_connected()
+        return await self.__rx_video.get()
     
     def __del__(self):
         try:
@@ -332,7 +564,9 @@ class webWrapper:
 @click.option('--upnp', is_flag=True, help='(Host mode) Try to open the port automatically via UPnP (miniupnpc)')
 @click.option('--host', '-H', is_flag=True, help='Run as host (server mode)')
 @click.option('--mute', '-M', is_flag=True, help='mute audio output')
-def main(device_index, dest_ip, dest_port, bind_ip, bind_port, upnp, host, mute):
+@click.option('--video-width', default=320, type=int, show_default=True, help='Transmit video width (pixels)')
+@click.option('--video-height', default=240, type=int, show_default=True, help='Transmit video height (pixels)')
+def main(device_index, dest_ip, dest_port, bind_ip, bind_port, upnp, host, mute, video_width, video_height):
 
     logger.info(f"Current IP address: {socket.gethostbyname(socket.gethostname())}")
 
@@ -365,7 +599,7 @@ def main(device_index, dest_ip, dest_port, bind_ip, bind_port, upnp, host, mute)
             # Map the external dest_port (or bind_port override) to the local bind port.
             external_port = int(dest_port if dest_port != -1 else effective_bind_port)
             internal_port = int(effective_bind_port)
-            upnp_mapping = _UpnpPortMapping(external_port=external_port, internal_port=internal_port)
+            upnp_mapping = UpnpPortMapping(external_port=external_port, internal_port=internal_port)
             try:
                 upnp_mapping.open()
             except Exception as e:
@@ -374,6 +608,29 @@ def main(device_index, dest_ip, dest_port, bind_ip, bind_port, upnp, host, mute)
 
         networkInterface = webWrapper(dest_ip, dest_port, host, bind_ip=bind_ip, bind_port=effective_bind_port)
         await networkInterface.aconnect()
+
+        # Video: initialize camera (best-effort). Always JPEG compress for bandwidth.
+        cam = None
+        video_requested = bool(video_width > 0 and video_height > 0)
+        video_send_enabled = False
+        local_frame: np.ndarray | None = None
+        remote_frame: np.ndarray | None = None
+        frame_lock = threading.Lock()
+
+        if video_requested:
+            try:
+                cam = cameraInterface(requested_width=int(video_width), requested_height=int(video_height), buffer_size=2)
+                if cam.wait_for_frame(timeout=2.0):
+                    video_send_enabled = True
+                    logger.info(f"Video enabled: {video_width}x{video_height} JPEG")
+                else:
+                    logger.warning("Camera opened but no frames arrived; disabling video")
+                    cam.close()
+                    cam = None
+            except Exception as e:
+                logger.warning(f"Failed to start camera; continuing without video: {e}")
+                cam = None
+                video_send_enabled = False
 
         frame_length = 512
         bytes_per_frame = frame_length * 2  # int16 mono
@@ -414,19 +671,24 @@ def main(device_index, dest_ip, dest_port, bind_ip, bind_port, upnp, host, mute)
             stream.start()
 
         try:
+            stop_event = asyncio.Event()
+
             async def capture_and_send() -> None:
-                while True:
+                while not stop_event.is_set():
                     # PvRecorder.read() is blocking; don't stall the asyncio loop.
                     frame = await asyncio.to_thread(mic.getData)
                     pcm = np.asarray(frame, dtype=np.int16).tobytes()
                     # Send fixed-size blocks to keep playback stable.
                     if len(pcm) != bytes_per_frame:
                         pcm = pcm[:bytes_per_frame].ljust(bytes_per_frame, b"\x00")
-                    await networkInterface.asend(pcm)
+                    await networkInterface.asend_audio(pcm)
 
             async def recv_and_buffer() -> None:
-                while True:
-                    pcm = await networkInterface.arecv()
+                while not stop_event.is_set():
+                    try:
+                        pcm = await asyncio.wait_for(networkInterface.arecv_audio(), timeout=0.1)
+                    except asyncio.TimeoutError:
+                        continue
                     if len(pcm) != bytes_per_frame:
                         # Keep output stream happy even if framing changes.
                         pcm = pcm[:bytes_per_frame].ljust(bytes_per_frame, b"\x00")
@@ -451,12 +713,110 @@ def main(device_index, dest_ip, dest_port, bind_ip, bind_port, upnp, host, mute)
                             except queue.Full:
                                 pass
 
-            await asyncio.gather(capture_and_send(), recv_and_buffer())
+            async def capture_video_and_send() -> None:
+                if not video_send_enabled or cam is None:
+                    return
+                nonlocal local_frame
+                # Conservative default; avoids swamping audio.
+                target_fps = 15.0
+                frame_interval = 1.0 / target_fps
+                jpeg_quality = 70
+
+                next_t = time.monotonic()
+                while not stop_event.is_set():
+                    now = time.monotonic()
+                    if now < next_t:
+                        await asyncio.sleep(next_t - now)
+                    next_t = max(next_t + frame_interval, time.monotonic())
+
+                    img = cam.get_frame(int(video_width), int(video_height), copy=True, color="bgr")
+                    ok, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
+                    if not ok:
+                        continue
+                    jpg = buf.tobytes()
+                    await networkInterface.asend_video(jpg)
+
+                    with frame_lock:
+                        local_frame = img
+
+            async def recv_video_and_decode() -> None:
+                if not video_requested:
+                    return
+                nonlocal remote_frame
+                while not stop_event.is_set():
+                    try:
+                        jpg = await asyncio.wait_for(networkInterface.arecv_video(), timeout=0.1)
+                    except asyncio.TimeoutError:
+                        continue
+                    arr = np.frombuffer(jpg, dtype=np.uint8)
+                    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if img is None:
+                        continue
+                    with frame_lock:
+                        remote_frame = img
+
+            async def ui_loop() -> None:
+                # OpenCV UI must call waitKey periodically.
+                cv2.namedWindow("Local", cv2.WINDOW_NORMAL)
+                cv2.namedWindow("Remote", cv2.WINDOW_NORMAL)
+                try:
+                    while not stop_event.is_set():
+                        lf = None
+                        rf = None
+                        with frame_lock:
+                            if local_frame is not None:
+                                lf = local_frame
+                            if remote_frame is not None:
+                                rf = remote_frame
+
+                        if lf is not None:
+                            cv2.imshow("Local", lf)
+                        if rf is not None:
+                            cv2.imshow("Remote", rf)
+
+                        key = cv2.waitKey(1) & 0xFF
+                        if key == ord('q'):
+                            stop_event.set()
+                            break
+                        await asyncio.sleep(0.01)
+                finally:
+                    try:
+                        cv2.destroyAllWindows()
+                    except Exception:
+                        pass
+
+            tasks: list[asyncio.Task] = [
+                asyncio.create_task(capture_and_send()),
+                asyncio.create_task(recv_and_buffer()),
+                asyncio.create_task(ui_loop()),
+            ]
+            if video_requested:
+                tasks.append(asyncio.create_task(recv_video_and_decode()))
+            if video_send_enabled:
+                tasks.append(asyncio.create_task(capture_video_and_send()))
+
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            # If anything finishes (UI quit, error, disconnect), stop everything.
+            stop_event.set()
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for t in done:
+                if t.cancelled():
+                    continue
+                exc = t.exception()
+                if exc is not None and not isinstance(exc, asyncio.CancelledError):
+                    raise exc
         finally:
             if stream is not None:
                 try:
                     stream.stop()
                     stream.close()
+                except Exception:
+                    pass
+            if cam is not None:
+                try:
+                    cam.close()
                 except Exception:
                     pass
             await networkInterface.aclose()

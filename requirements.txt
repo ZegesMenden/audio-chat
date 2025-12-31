@@ -1,0 +1,10 @@
+# Runtime dependencies for audio-chat
+# Install with: pip install -r requirements.txt
+
+click
+loguru
+miniupnpc
+numpy
+opencv-python
+pvrecorder
+sounddevice
