@@ -1,7 +1,7 @@
 # Runtime dependencies for audio-chat
 # Install with: pip install -r requirements.txt
 
-click
+PySide6
 loguru
 miniupnpc
 numpy
